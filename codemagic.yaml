@@ -1,0 +1,351 @@
+workflows:
+  tilthud-ios:
+    name: TiltHUD iPhone
+    instance_type: mac_mini_m2
+    max_build_duration: 25
+    environment:
+      xcode: latest
+    scripts:
+      - name: Prepare embedded project
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          mkdir -p TiltHUD.xcodeproj
+          cat > 'App.swift' <<'TILT_END'
+          import UIKit
+          import AVKit
+          import AVFoundation
+          import CoreMotion
+
+          @main
+          final class App: UIResponder, UIApplicationDelegate {
+              var window: UIWindow?
+              func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey:Any]?) -> Bool {
+                  let w = UIWindow(frame: UIScreen.main.bounds)
+                  w.rootViewController = Panel()
+                  w.makeKeyAndVisible()
+                  window = w
+                  return true
+              }
+          }
+
+          final class Monitor: UIView {
+              override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
+              var video: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+          }
+
+          func estimates(_ degrees: Double) -> [String] {
+              let a = degrees * .pi / 180
+              let b = a + 7.0 * Double.pi / 180
+              let d = 4.9 - 1.545 * sin(a)
+              func meters(_ x: Double) -> String { x < 0 ? "—" : String(format:"%.1f m",x) }
+              return [meters(729 * sin(2*b) / 9.8),
+                      meters(29.91 * 29.91 * sin(2*a) / 4),
+                      50.34 * sin(a) / d > 7 ? "超时" : meters(6208.58 * sin(2*a) / (d*d))]
+          }
+
+          final class Panel: UIViewController, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
+              let monitor = Monitor()
+              let motion = CMMotionManager()
+              let note = UILabel()
+              let gain = UISlider()
+              let gainText = UILabel()
+              let reverse = UISwitch()
+              let pipButton = UIButton(type: .system)
+              var pip: AVPictureInPictureController?
+              var clock: Timer?
+              var offset: Double?
+              var measured: Double?
+              var paused = false
+              var started = false
+              var lastSample = 0.0
+              let green = UIColor(red:0.32,green:0.95,blue:0.75,alpha:1)
+              let formatter: DateFormatter = {
+                  let f = DateFormatter()
+                  f.dateFormat = "HH:mm:ss"
+                  return f
+              }()
+
+              func button(_ b: UIButton, _ title: String, _ action: Selector) {
+                  b.setTitle(title, for:.normal)
+                  b.setTitleColor(.black,for:.normal)
+                  b.backgroundColor = green
+                  b.layer.cornerRadius = 12
+                  b.titleLabel?.font = .boldSystemFont(ofSize:16)
+                  b.heightAnchor.constraint(equalToConstant:46).isActive = true
+                  b.addTarget(self,action:action,for:.touchUpInside)
+              }
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = UIColor(white:0.055,alpha:1)
+                  overrideUserInterfaceStyle = .dark
+                  let scroll = UIScrollView()
+                  let stack = UIStackView()
+                  stack.axis = .vertical
+                  stack.spacing = 14
+                  view.addSubview(scroll)
+                  scroll.addSubview(stack)
+                  scroll.translatesAutoresizingMaskIntoConstraints = false
+                  stack.translatesAutoresizingMaskIntoConstraints = false
+                  let safe = view.safeAreaLayoutGuide
+                  let area = scroll.contentLayoutGuide
+                  NSLayoutConstraint.activate([
+                      scroll.leadingAnchor.constraint(equalTo:safe.leadingAnchor),
+                      scroll.trailingAnchor.constraint(equalTo:safe.trailingAnchor),
+                      scroll.topAnchor.constraint(equalTo:safe.topAnchor),
+                      scroll.bottomAnchor.constraint(equalTo:safe.bottomAnchor),
+                      stack.leadingAnchor.constraint(equalTo:area.leadingAnchor,constant:16),
+                      stack.trailingAnchor.constraint(equalTo:area.trailingAnchor,constant:-16),
+                      stack.widthAnchor.constraint(equalTo:scroll.frameLayoutGuide.widthAnchor,constant:-32),
+                      stack.topAnchor.constraint(equalTo:area.topAnchor,constant:12),
+                      stack.bottomAnchor.constraint(equalTo:area.bottomAnchor,constant:-16)
+                  ])
+                  let title = UILabel()
+                  title.text = "俯仰仪   /   ±80°"
+                  title.font = .boldSystemFont(ofSize:23)
+                  monitor.video.videoGravity = .resizeAspect
+                  monitor.heightAnchor.constraint(equalToConstant:155).isActive = true
+                  let zero = UIButton(type:.system)
+                  button(zero,"水平归零",#selector(calibrate))
+                  button(pipButton,"启动画中画",#selector(toggle))
+                  let row = UIStackView(arrangedSubviews:[zero,pipButton])
+                  row.spacing = 10
+                  row.distribution = .fillEqually
+                  note.numberOfLines = 0
+                  note.textColor = green
+                  note.text = "按游戏握姿拿好手机，保持水平视角时的姿势并归零。"
+                  gain.minimumValue = 0.1
+                  gain.maximumValue = 8
+                  let saved = UserDefaults.standard.float(forKey:"gain")
+                  gain.value = saved > 0 ? saved : 1
+                  gain.tintColor = green
+                  reverse.isOn = UserDefaults.standard.bool(forKey:"flip")
+                  gain.addTarget(self,action:#selector(change),for:.valueChanged)
+                  reverse.addTarget(self,action:#selector(change),for:.valueChanged)
+                  change()
+                  let direction = UILabel()
+                  direction.text = "反转俯仰方向"
+                  let row2 = UIStackView(arrangedSubviews:[direction,reverse])
+                  let help = UILabel()
+                  help.numberOfLines = 0
+                  help.font = .systemFont(ofSize:14)
+                  help.textColor = .lightGray
+                  help.text = "仅估算手机倾角与同高距离。游戏内滑屏、开镜或灵敏度变化会导致偏差。小窗时间停住或出现“无新数据”时，读数已失效。"
+                  for item in [title,monitor,row,note,gainText,gain,row2,help] as [UIView] { stack.addArrangedSubview(item) }
+              }
+
+              @objc func change() {
+                  gainText.text = String(format:"角度倍率     %.2f ×",gain.value)
+                  UserDefaults.standard.set(gain.value,forKey:"gain")
+                  UserDefaults.standard.set(reverse.isOn,forKey:"flip")
+              }
+              override func viewDidAppear(_ animated: Bool) {
+                  super.viewDidAppear(animated)
+                  if started { return }
+                  started = true
+                  if AVPictureInPictureController.isPictureInPictureSupported() {
+                      let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer:monitor.video,playbackDelegate:self)
+                      pip = AVPictureInPictureController(contentSource:source)
+                      pip?.delegate = self
+                      pip?.requiresLinearPlayback = true
+                  } else {
+                      note.text = "本设备不支持画中画。"
+                  }
+                  guard motion.isDeviceMotionAvailable else { note.text = "设备姿态不可用"; return }
+                  motion.deviceMotionUpdateInterval = 1.0/30
+                  motion.startDeviceMotionUpdates()
+                  clock = Timer.scheduledTimer(withTimeInterval:0.1,repeats:true) { [weak self] _ in self?.frame() }
+              }
+              @objc func calibrate() {
+                  guard let value = measured, ProcessInfo.processInfo.systemUptime-lastSample < 0.8 else {
+                      note.text = "尚未收到有效姿态，请稍后重试。"; return
+                  }
+                  offset = value
+                  paused = false
+                  pip?.invalidatePlaybackState()
+                  note.text = "已归零。启动画中画后再切到游戏，检查时间是否持续更新。"
+              }
+              @objc func toggle() {
+                  guard let p = pip else { note.text = "当前无法使用画中画"; return }
+                  if p.isPictureInPictureActive { p.stopPictureInPicture(); return }
+                  guard offset != nil else { note.text = "请先水平归零。"; return }
+                  do {
+                      let audio = AVAudioSession.sharedInstance()
+                      try audio.setCategory(.playback,mode:.moviePlayback,options:[.mixWithOthers])
+                      try audio.setActive(true)
+                  } catch { note.text = error.localizedDescription; return }
+                  paused = false
+                  p.invalidatePlaybackState()
+                  guard p.isPictureInPicturePossible else {
+                      note.text = "画中画暂不可用。请检查系统设置并稍后再试。"; return
+                  }
+                  p.startPictureInPicture()
+              }
+
+              func frame() {
+                  if paused { return }
+                  let now = ProcessInfo.processInfo.systemUptime
+                  if let m = motion.deviceMotion, m.timestamp > lastSample {
+                      let g = m.gravity
+                      // Elevation of the screen normal. No dependence on portrait/landscape axes.
+                      let tilt = asin(max(-1.0,min(1.0,-g.z))) * 180 / Double.pi
+                      if let old = measured, now-lastSample < 0.8 {
+                          measured = old*0.25 + tilt*0.75
+                      } else { measured = tilt }
+                      lastSample = m.timestamp
+                  }
+                  let valid = measured != nil && now-lastSample < 0.8
+                  let angle = max(-80.0,min(80.0,((measured ?? 0)-(offset ?? 0))*Double(gain.value)*(reverse.isOn ? -1.0 : 1.0)))
+                  let ready = valid && offset != nil
+                  let values = ready ? estimates(angle) : ["—","—","—"]
+                  let w = 720, h = 300
+                  var buffer: CVPixelBuffer?
+                  let attrs = [kCVPixelBufferIOSurfacePropertiesKey as String: [String:Any]()] as CFDictionary
+                  guard CVPixelBufferCreate(nil,w,h,kCVPixelFormatType_32BGRA,attrs,&buffer)==0, let px = buffer else { return }
+                  CVPixelBufferLockBaseAddress(px,[])
+                  let flags = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+                  guard let ctx = CGContext(data:CVPixelBufferGetBaseAddress(px),width:w,height:h,bitsPerComponent:8,bytesPerRow:CVPixelBufferGetBytesPerRow(px),space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:flags) else {
+                      CVPixelBufferUnlockBaseAddress(px,[]); return
+                  }
+                  ctx.translateBy(x:0,y:CGFloat(h))
+                  ctx.scaleBy(x:1,y:-1)
+                  UIGraphicsPushContext(ctx)
+                  UIColor(red:0.05,green:0.095,blue:0.14,alpha:1).setFill()
+                  UIRectFill(CGRect(x:0,y:0,width:720,height:300))
+                  func text(_ str:String,_ x:CGFloat,_ y:CGFloat,_ size:CGFloat,_ color:UIColor) {
+                      (str as NSString).draw(at:CGPoint(x:x,y:y),withAttributes:[.font:UIFont.monospacedDigitSystemFont(ofSize:size,weight:.semibold),.foregroundColor:color])
+                  }
+                  text(ready ? String(format:"%+.1f°",angle) : (valid ? "待归零" : "无新数据"),28,16,ready ? 76 : 52,ready ? green : .orange)
+                  text("倾角估算",505,25,31,.white)
+                  text(formatter.string(from:Date()),505,72,32,green)
+                  green.setFill()
+                  UIRectFill(CGRect(x:28,y:131,width:664,height:2))
+                  for i in 0..<3 {
+                      let x = CGFloat(28+231*i)
+                      text(["手雷","电箭","导弹"][i],x,151,33,.lightGray)
+                      text(values[i],x,202,45,.white)
+                  }
+                  UIGraphicsPopContext()
+                  CVPixelBufferUnlockBaseAddress(px,[])
+                  let layer = monitor.video
+                  if layer.status == .failed { layer.flush() }
+                  guard layer.isReadyForMoreMediaData else { return }
+                  var desc: CMVideoFormatDescription?
+                  guard CMVideoFormatDescriptionCreateForImageBuffer(allocator:nil,imageBuffer:px,formatDescriptionOut:&desc)==0, let format = desc else { return }
+                  var timing = CMSampleTimingInfo(duration:CMTime(value:1,timescale:10),presentationTimeStamp:CMClockGetTime(CMClockGetHostTimeClock()),decodeTimeStamp:.invalid)
+                  var sample: CMSampleBuffer?
+                  guard CMSampleBufferCreateReadyWithImageBuffer(allocator:nil,imageBuffer:px,formatDescription:format,sampleTiming:&timing,sampleBufferOut:&sample)==0, let frame = sample else { return }
+                  if let list = CMSampleBufferGetSampleAttachmentsArray(frame,createIfNecessary:true) {
+                      let dict = unsafeBitCast(CFArrayGetValueAtIndex(list,0),to:CFMutableDictionary.self)
+                      CFDictionarySetValue(dict,Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),Unmanaged.passUnretained(NSNumber(value:true)).toOpaque())
+                  }
+                  layer.enqueue(frame)
+              }
+
+              func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+                  pipButton.setTitle("停止画中画",for:.normal)
+              }
+              func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+                  pipButton.setTitle("启动画中画",for:.normal)
+                  paused = false
+                  try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
+              }
+              func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+                  note.text = error.localizedDescription
+                  try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
+              }
+              func pictureInPictureController(_ controller: AVPictureInPictureController, setPlaying playing: Bool) {
+                  paused = !playing
+                  controller.invalidatePlaybackState()
+              }
+              func pictureInPictureControllerTimeRangeForPlayback(_ controller: AVPictureInPictureController) -> CMTimeRange {
+                  CMTimeRange(start:.zero,duration:.positiveInfinity)
+              }
+              func pictureInPictureControllerIsPlaybackPaused(_ controller: AVPictureInPictureController) -> Bool { paused }
+              func pictureInPictureController(_ controller: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+              func pictureInPictureController(_ controller: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completionHandler: @escaping () -> Void) { completionHandler() }
+          }
+          TILT_END
+          cat > 'Info.plist' <<'TILT_END'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          	<key>CFBundleDisplayName</key>
+          	<string>俯仰仪</string>
+          	<key>CFBundleExecutable</key>
+          	<string>$(EXECUTABLE_NAME)</string>
+          	<key>CFBundleIdentifier</key>
+          	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+          	<key>CFBundleInfoDictionaryVersion</key>
+          	<string>6.0</string>
+          	<key>CFBundleName</key>
+          	<string>TiltHUD</string>
+          	<key>CFBundlePackageType</key>
+          	<string>APPL</string>
+          	<key>CFBundleShortVersionString</key>
+          	<string>1.0</string>
+          	<key>CFBundleVersion</key>
+          	<string>1</string>
+          	<key>NSMotionUsageDescription</key>
+          	<string>使用手机姿态估算俯仰角，在画中画中显示。</string>
+          	<key>UIBackgroundModes</key>
+          	<array>
+          		<string>audio</string>
+          	</array>
+          	<key>UILaunchScreen</key>
+          	<dict/>
+          	<key>UISupportedInterfaceOrientations</key>
+          	<array>
+          		<string>UIInterfaceOrientationPortrait</string>
+          		<string>UIInterfaceOrientationLandscapeLeft</string>
+          		<string>UIInterfaceOrientationLandscapeRight</string>
+          	</array>
+          </dict>
+          </plist>
+          TILT_END
+          cat > 'TiltHUD.xcodeproj/project.pbxproj' <<'TILT_END'
+          // !$*UTF8*$!
+          {
+           archiveVersion = 1;
+           classes = {};
+           objectVersion = 56;
+           objects = {
+           A00000000000000000000001 = {isa = PBXProject; attributes = {LastUpgradeCheck = 1600;}; buildConfigurationList = A00000000000000000000002; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; knownRegions = (en,Base,); mainGroup = A00000000000000000000003; productRefGroup = A00000000000000000000004; projectDirPath = ""; projectRoot = ""; targets = (A00000000000000000000005,); };
+           A00000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000006,A00000000000000000000007,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;};
+           A00000000000000000000003 = {isa = PBXGroup; children = (A00000000000000000000008,A00000000000000000000004,); sourceTree = "<group>";};
+           A00000000000000000000004 = {isa = PBXGroup; children = (A00000000000000000000009,); name = Products; sourceTree = "<group>";};
+           A00000000000000000000005 = {isa = PBXNativeTarget; buildConfigurationList = A00000000000000000000010; buildPhases = (A00000000000000000000011,); buildRules = (); dependencies = (); name = TiltHUD; productName = TiltHUD; productReference = A00000000000000000000009; productType = "com.apple.product-type.application";};
+           A00000000000000000000006 = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = iphoneos; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; IPHONEOS_DEPLOYMENT_TARGET = 16.0;}; name = Debug;};
+           A00000000000000000000007 = {isa = XCBuildConfiguration; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0;}; name = Release;};
+           A00000000000000000000008 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>";};
+           A00000000000000000000009 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = TiltHUD.app; sourceTree = BUILT_PRODUCTS_DIR;};
+           A00000000000000000000010 = {isa = XCConfigurationList; buildConfigurations = (A00000000000000000000012,A00000000000000000000013,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release;};
+           A00000000000000000000011 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000014,); runOnlyForDeploymentPostprocessing = 0;};
+           A00000000000000000000012 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; INFOPLIST_FILE = Info.plist; PRODUCT_BUNDLE_IDENTIFIER = com.example.tilthud.k7m9; PRODUCT_NAME = TiltHUD; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1;}; name = Debug;};
+           A00000000000000000000013 = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_STYLE = Automatic; INFOPLIST_FILE = Info.plist; PRODUCT_BUNDLE_IDENTIFIER = com.example.tilthud.k7m9; PRODUCT_NAME = TiltHUD; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1;}; name = Release;};
+           A00000000000000000000014 = {isa = PBXBuildFile; fileRef = A00000000000000000000008;};
+           };
+           rootObject = A00000000000000000000001;
+          }
+          TILT_END
+
+      - name: Compile unsigned iPhone application
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          xcodebuild -version
+          plutil -lint Info.plist
+          xcodebuild -project TiltHUD.xcodeproj -target TiltHUD \
+            -configuration Release -sdk iphoneos ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CONFIGURATION_BUILD_DIR="$PWD/out" build
+          test -x out/TiltHUD.app/TiltHUD
+          plutil -lint out/TiltHUD.app/Info.plist
+          lipo out/TiltHUD.app/TiltHUD -verify_arch arm64
+          mkdir Payload
+          cp -R out/TiltHUD.app Payload/
+          zip -qry TiltHUD-unsigned.ipa Payload
+          unzip -tq TiltHUD-unsigned.ipa
+    artifacts:
+      - TiltHUD-unsigned.ipa
