@@ -1,6 +1,6 @@
 workflows:
   tilthud-ios:
-    name: TiltHUD iPhone
+    name: TiltHUD iPhone V2
     instance_type: mac_mini_m2
     max_build_duration: 25
     environment:
@@ -263,7 +263,7 @@ workflows:
               }
               func pictureInPictureControllerIsPlaybackPaused(_ controller: AVPictureInPictureController) -> Bool { paused }
               func pictureInPictureController(_ controller: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
-              func pictureInPictureController(_ controller: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completionHandler: @escaping () -> Void) { completionHandler() }
+              func pictureInPictureController(_ controller: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping @Sendable () -> Void) { completionHandler() }
           }
           TILT_END
           cat > 'Info.plist' <<'TILT_END'
@@ -336,10 +336,14 @@ workflows:
           set -euo pipefail
           xcodebuild -version
           plutil -lint Info.plist
-          xcodebuild -project TiltHUD.xcodeproj -target TiltHUD \
+          if ! xcodebuild -project TiltHUD.xcodeproj -target TiltHUD \
             -configuration Release -sdk iphoneos ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CONFIGURATION_BUILD_DIR="$PWD/out" build
+            CONFIGURATION_BUILD_DIR="$PWD/out" build 2>&1 | tee xcodebuild.log; then
+            echo "=== Xcode diagnostics ==="
+            grep -E 'error:|fatal error:|note: requirement' xcodebuild.log | cut -c1-500 | head -25 || true
+            exit 65
+          fi
           test -x out/TiltHUD.app/TiltHUD
           plutil -lint out/TiltHUD.app/Info.plist
           lipo out/TiltHUD.app/TiltHUD -verify_arch arm64
@@ -349,3 +353,4 @@ workflows:
           unzip -tq TiltHUD-unsigned.ipa
     artifacts:
       - TiltHUD-unsigned.ipa
+
